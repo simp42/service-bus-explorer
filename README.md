@@ -1,6 +1,6 @@
 # Service Bus Explorer Cross-Platform
 
-A modern, cross-platform Azure Service Bus management tool built with .NET 8 and Avalonia UI.
+A modern, cross-platform Azure Service Bus management tool built with .NET 10 LTS and Avalonia UI.
 
 <img width="1728" height="1084" alt="スクリーンショット 2025-08-03 21 44 19" src="https://github.com/user-attachments/assets/3eb3ada0-c27c-417b-a143-0610687b2dcb" />
 
@@ -24,7 +24,7 @@ A modern, cross-platform Azure Service Bus management tool built with .NET 8 and
 
 ### Prerequisites
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 - Azure Service Bus namespace with connection string
 
 ### Installation
@@ -78,9 +78,12 @@ dotnet run --project src/ServiceBusExplorer.UI
 1. **Connect to Service Bus**:
    - Click the "Connect" button
    - Choose your authentication method:
-     - **Connection String**: Paste your full connection string from Azure Portal
+     - **Connection String**: Paste your string from Azure Portal to connect once. To reuse it, check **Save in my system keyring after connecting** and enter a unique name. Nothing is saved until the connection succeeds.
+     - **Saved connections**: Select a name and click **Connect**, or click **Forget** to remove it from the keyring. Forgetting a connection does not revoke the Azure key.
      - **Azure Credentials**: Enter your namespace URL (e.g., `myservicebus.servicebus.windows.net`) and sign in via browser
    - The namespace tree will populate with your queues and topics
+
+   Saved connections use macOS Keychain, Windows Credential Manager, or a Linux Secret Service keyring. If the keyring is unavailable, you can still connect without saving. The app does not fall back to a settings file.
 
 2. **Browse Messages**:
    - Select a queue or subscription from the tree

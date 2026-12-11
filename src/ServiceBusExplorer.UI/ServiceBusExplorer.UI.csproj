@@ -3,7 +3,7 @@
   <PropertyGroup>
     <!-- 基本設定 -->
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
 
     <!-- Avalonia 共通 -->
