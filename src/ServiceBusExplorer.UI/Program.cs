@@ -37,6 +37,7 @@ internal static class Program
         // Core
         // LogService (singleton for app-wide logging)
         services.AddSingleton<ILogService, LogService>();
+        services.AddSingleton<ISavedConnectionStore, KeyringConnectionStore>();
 
         // NamespaceService factory (needs INamespaceProvider and connection string)
         services.AddTransient<Func<INamespaceProvider, string, NamespaceService>>(sp =>

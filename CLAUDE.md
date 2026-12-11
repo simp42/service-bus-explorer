@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Service Bus Explorer is a cross-platform Azure Service Bus management tool built with .NET 8 and Avalonia UI. It allows users to browse Service Bus namespaces, manage queues/topics/subscriptions, and perform message operations (peek, send, delete, purge, resubmit).
+Service Bus Explorer is a cross-platform Azure Service Bus management tool built with .NET 10 LTS and Avalonia UI. It allows users to browse Service Bus namespaces, manage queues/topics/subscriptions, and perform message operations (peek, send, delete, purge, resubmit).
 
 ## Development Commands
 
@@ -111,7 +111,7 @@ Messages are displayed with pagination and filtering:
 
 ### Connection String Management
 
-Connection strings are stored in `MainWindowViewModel._currentConnectionString` after successful connection. They are passed to service factories when creating provider instances.
+The main window keeps a `ServiceBusAuthContext` for the active connection. Saving is opt-in and must use the OS credential store. Never log raw connection strings or credential-bearing exceptions.
 
 ### Async/Await Patterns
 

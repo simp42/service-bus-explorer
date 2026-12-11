@@ -25,7 +25,7 @@ If applicable, add screenshots to help explain your problem.
 
 **Environment (please complete the following information):**
  - OS: [e.g. Windows 11, macOS 14, Ubuntu 22.04]
- - .NET Version: [e.g. 8.0.100]
+ - .NET Version: [e.g. 10.0.100]
  - Service Bus Explorer Version: [e.g. 1.0.0]
 
 **Additional context**

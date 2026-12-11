@@ -228,10 +228,10 @@ public partial class MainWindowViewModel : ObservableObject
             // Do not automatically select and load messages
             // User should manually select a queue or topic
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            ErrorMessage = $"Error connecting: {ex.Message}";
-            _logService.LogError("MainWindowViewModel", "Error connecting to Service Bus", ex);
+            ErrorMessage = "Could not load the Service Bus namespace.";
+            _logService.LogError("MainWindowViewModel", ErrorMessage);
         }
         finally
         {
