@@ -1,6 +1,8 @@
 #nullable disable
 using System.ComponentModel;
+using Azure.Messaging.ServiceBus;
 using FluentAssertions;
+using ServiceBusExplorer.Infrastructure;
 using ServiceBusExplorer.UI.Models;
 
 namespace ServiceBusExplorer.Tests.UI.Models;
@@ -8,6 +10,51 @@ namespace ServiceBusExplorer.Tests.UI.Models;
 [TestFixture]
 public class MessageViewModelTests
 {
+    [Test]
+    public void MappingAndFormatting_ShouldPreserveExactDeleteIdentity()
+    {
+        var dto = new ServiceBusReceivedMessageDto(
+            "duplicate-id", "subject", "application/json", DateTimeOffset.UtcNow, "{\"a\":1}",
+            true, SequenceNumber: 844424930131975, SessionId: "session-a",
+            State: ServiceBusMessageState.Deferred);
+
+        var message = MessageViewModel.FromMessage(dto).WithBody("{\n  \"a\": 1\n}");
+
+        message.DeleteTarget.Should().NotBeNull();
+        message.DeleteTarget!.SequenceNumber.Should().Be(844424930131975);
+        message.DeleteTarget.SessionId.Should().Be("session-a");
+        message.DeleteTarget.MessageId.Should().Be("duplicate-id");
+        message.DeleteTarget.State.Should().Be(ServiceBusMessageState.Deferred);
+        message.IsDeadLetter.Should().BeTrue();
+        message.Body.Should().Contain("\n");
+    }
+
+    [TestCase(false, ServiceBusMessageState.Deferred, true)]
+    [TestCase(true, ServiceBusMessageState.Deferred, true)]
+    [TestCase(true, ServiceBusMessageState.Active, true)]
+    [TestCase(false, ServiceBusMessageState.Active, false)]
+    [TestCase(false, ServiceBusMessageState.Scheduled, false)]
+    public void CanDelete_ShouldOnlyAllowSafelyTargetableMessages(bool deadLetter, ServiceBusMessageState state, bool expected)
+    {
+        var dto = new ServiceBusReceivedMessageDto(
+            "id", "", "", DateTimeOffset.UtcNow, "body", deadLetter,
+            SequenceNumber: 7, State: state);
+
+        var message = MessageViewModel.FromMessage(dto);
+
+        message.CanDelete.Should().Be(expected);
+        (message.DeleteUnavailableReason is null).Should().Be(expected);
+    }
+
+    [Test]
+    public void MappingWithoutBrokerIdentity_ShouldNotAllowDeletion()
+    {
+        var dto = new ServiceBusReceivedMessageDto(
+            "id", "", "", DateTimeOffset.UtcNow, "body");
+
+        MessageViewModel.FromMessage(dto).DeleteTarget.Should().BeNull();
+    }
+
     [Test]
     public void Constructor_ShouldSetPropertiesCorrectly()
     {

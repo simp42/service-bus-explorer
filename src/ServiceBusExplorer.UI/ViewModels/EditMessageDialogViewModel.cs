@@ -26,21 +26,25 @@ public partial class EditMessageDialogViewModel(Window window) : ObservableObjec
     
     [ObservableProperty]
     private bool _isOriginalDeadLetter = false;
+
+    [ObservableProperty]
+    private bool _canDeleteOriginal = false;
     
     public bool IsJsonContent => ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) ?? false;
     public bool IsXmlContent => ContentType?.Contains("xml", StringComparison.OrdinalIgnoreCase) ?? false;
     
     public bool DialogResult { get; private set; }
 
-    public void Initialize(string messageId, string messageBody, string contentType, bool isDeadLetter)
+    public void Initialize(string messageId, string messageBody, string contentType, bool isDeadLetter, bool canDeleteOriginal)
     {
         OriginalMessageId = messageId;
         MessageBody = messageBody;
         ContentType = contentType;
         IsOriginalDeadLetter = isDeadLetter;
+        CanDeleteOriginal = canDeleteOriginal;
         
         // Dead Letter メッセージの場合、デフォルトで削除オプションをオンにする
-        DeleteOriginal = isDeadLetter;
+        DeleteOriginal = isDeadLetter && canDeleteOriginal;
     }
     
     [RelayCommand]
@@ -100,6 +104,14 @@ public partial class EditMessageDialogViewModel(Window window) : ObservableObjec
         _window.Close();
     }
     
+    partial void OnDeleteOriginalChanged(bool value)
+    {
+        if (value && !CanDeleteOriginal)
+        {
+            DeleteOriginal = false;
+        }
+    }
+
     partial void OnContentTypeChanged(string value)
     {
         OnPropertyChanged(nameof(IsJsonContent));

@@ -6,163 +6,129 @@ namespace ServiceBusExplorer.Infrastructure;
 public sealed class AzureMessageDeleteProvider : IMessageDeleteProvider
 {
     private readonly ServiceBusClient _client;
+    private readonly ServiceBusAuthContext _authContext;
 
     public AzureMessageDeleteProvider(ServiceBusAuthContext authContext)
     {
         ArgumentNullException.ThrowIfNull(authContext);
+        _authContext = authContext;
         _client = authContext.CreateServiceBusClient();
     }
 
-    public async Task DeleteActiveMessageAsync(
-        string queueOrTopic,
-        string? subscription,
-        string messageId,
-        CancellationToken cancellationToken = default)
-    {
-        Console.WriteLine($"[AzureMessageDeleteProvider] DeleteActiveMessageAsync called - Queue/Topic: {queueOrTopic}, Subscription: {subscription ?? "null"}, MessageId: {messageId}");
+    public Task<MessageDeleteResult> DeleteActiveMessageAsync(
+        string queueOrTopic, string? subscription, MessageDeleteTarget target,
+        CancellationToken cancellationToken = default) =>
+        DeleteAsync(queueOrTopic, subscription, target, SubQueue.None, cancellationToken);
 
-        var receiver = subscription is null
-            ? _client.CreateReceiver(queueOrTopic, new ServiceBusReceiverOptions
-                {
-                    ReceiveMode = ServiceBusReceiveMode.PeekLock,
-                    SubQueue = SubQueue.None
-                })
-            : _client.CreateReceiver(queueOrTopic, subscription,
-                new ServiceBusReceiverOptions
-                {
-                    ReceiveMode = ServiceBusReceiveMode.PeekLock,
-                    SubQueue = SubQueue.None
-                });
+    public Task<MessageDeleteResult> DeleteDeadLetterMessageAsync(
+        string queueOrTopic, string? subscription, MessageDeleteTarget target,
+        CancellationToken cancellationToken = default) =>
+        DeleteAsync(queueOrTopic, subscription, target, SubQueue.DeadLetter, cancellationToken);
+
+    private async Task<MessageDeleteResult> DeleteAsync(
+        string queueOrTopic, string? subscription, MessageDeleteTarget target,
+        SubQueue subQueue, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Peek is a disconnected snapshot, not a lock. Only deferred messages can be received
+        // by sequence number. Dead-letter messages are found by a sequence-number scan whose
+        // abandoned non-matches cannot be dead-lettered again; scanning the active entity would
+        // raise unrelated messages' delivery counts and could dead-letter them.
+        if (!target.CanDeleteSafely(subQueue == SubQueue.DeadLetter))
+        {
+            return new MessageDeleteResult(MessageDeleteOutcome.Unsupported,
+                target.State == ServiceBusMessageState.Scheduled
+                    ? "Scheduled messages require a separate cancellation operation and cannot be deleted here."
+                    : "Active messages can only be deleted safely when they are deferred. Receiving ordinary active messages to find this one would affect unrelated messages.");
+        }
 
         try
         {
-            var maxAttempts = 10;
-            var batchSize = 10;
-
-            for (var i = 0; i < maxAttempts; i++)
+            await using var receiver = await CreateReceiverAsync(queueOrTopic, subscription, target, subQueue, cancellationToken);
+            var message = await TargetedMessageReceiver.ReceiveAsync(receiver, target, cancellationToken);
+            if (message is null)
             {
-                var messages = await receiver.ReceiveMessagesAsync(
-                    maxMessages: batchSize,
-                    maxWaitTime: TimeSpan.FromSeconds(1),
-                    cancellationToken: cancellationToken);
-
-                if (!messages.Any())
-                {
-                    Console.WriteLine($"[AzureMessageDeleteProvider] No more messages in active queue");
-                    break;
-                }
-
-                Console.WriteLine($"[AzureMessageDeleteProvider] Received {messages.Count} messages in batch {i + 1}");
-
-                foreach (var message in messages)
-                {
-                    Console.WriteLine($"[AzureMessageDeleteProvider] Checking message ID: {message.MessageId} (looking for: {messageId})");
-
-                    if (message.MessageId == messageId)
-                    {
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Found target message! Attempting to complete...");
-                        // Found the target message, complete it to remove from active queue
-                        await receiver.CompleteMessageAsync(message, cancellationToken);
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Successfully deleted message {messageId} from active queue");
-                        return;
-                    }
-                    else
-                    {
-                        // Not the target message, abandon it so it remains in the queue
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Not the target message, abandoning {message.MessageId}");
-                        await receiver.AbandonMessageAsync(message, cancellationToken: cancellationToken);
-                    }
-                }
+                return NotFound(target);
             }
 
-            Console.WriteLine($"[AzureMessageDeleteProvider] Message {messageId} not found in active queue after {maxAttempts} attempts");
+            try
+            {
+                await receiver.CompleteMessageAsync(message, cancellationToken);
+            }
+            catch (ServiceBusException)
+            {
+                // A failed/lost acknowledgement cannot prove whether the broker removed the
+                // message. Do not retry completion or report either definitive failure or success.
+                return new MessageDeleteResult(MessageDeleteOutcome.Indeterminate,
+                    "Deletion acknowledgement was not received. The message may have been deleted. Reload and verify before retrying.");
+            }
+
+            return new MessageDeleteResult(MessageDeleteOutcome.Deleted, "Message completion was acknowledged by Service Bus.");
         }
-        finally
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageNotFound)
         {
-            await receiver.DisposeAsync();
+            return NotFound(target);
+        }
+        catch (ServiceBusException ex) when (ex.Reason is
+            ServiceBusFailureReason.SessionCannotBeLocked or ServiceBusFailureReason.SessionLockLost or
+            ServiceBusFailureReason.MessageLockLost or ServiceBusFailureReason.ServiceTimeout or
+            ServiceBusFailureReason.ServiceBusy or ServiceBusFailureReason.ServiceCommunicationProblem)
+        {
+            return new MessageDeleteResult(MessageDeleteOutcome.Unavailable,
+                "The selected message or session could not be acquired. Another receiver may hold its lock, or Service Bus may be temporarily unavailable.");
         }
     }
 
-    public async Task DeleteDeadLetterMessageAsync(
-        string queueOrTopic,
-        string? subscription,
-        string messageId,
-        CancellationToken cancellationToken = default)
+    private async Task<ServiceBusReceiver> CreateReceiverAsync(
+        string queueOrTopic, string? subscription, MessageDeleteTarget target,
+        SubQueue subQueue, CancellationToken cancellationToken)
     {
-        Console.WriteLine($"[AzureMessageDeleteProvider] DeleteDeadLetterMessageAsync called - Queue/Topic: {queueOrTopic}, Subscription: {subscription ?? "null"}, MessageId: {messageId}");
-
-        var receiver = subscription is null
-            ? _client.CreateReceiver(queueOrTopic, new ServiceBusReceiverOptions
-                {
-                    ReceiveMode = ServiceBusReceiveMode.PeekLock,
-                    SubQueue = SubQueue.DeadLetter
-                })
-            : _client.CreateReceiver(queueOrTopic, subscription,
-                new ServiceBusReceiverOptions
-                {
-                    ReceiveMode = ServiceBusReceiveMode.PeekLock,
-                    SubQueue = SubQueue.DeadLetter
-                });
-
-        try
+        // DLQs do not use the parent entity's session lock. For main entities, consult
+        // RequiresSession: a SessionId property alone does not mean sessions are enabled.
+        if (subQueue == SubQueue.None)
         {
-            // First, let's peek to see if messages are there
-            Console.WriteLine($"[AzureMessageDeleteProvider] Peeking dead letter queue first...");
-            var peekedMessages = await receiver.PeekMessagesAsync(10, cancellationToken: cancellationToken);
-            Console.WriteLine($"[AzureMessageDeleteProvider] Peeked {peekedMessages.Count} messages in dead letter queue");
-            foreach (var peeked in peekedMessages)
+            var admin = _authContext.CreateAdminClient();
+            var requiresSession = string.IsNullOrEmpty(subscription)
+                ? (await admin.GetQueueAsync(queueOrTopic, cancellationToken)).Value.RequiresSession
+                : (await admin.GetSubscriptionAsync(queueOrTopic, subscription, cancellationToken)).Value.RequiresSession;
+            if (requiresSession)
             {
-                Console.WriteLine($"[AzureMessageDeleteProvider] Peeked message ID: {peeked.MessageId}");
-            }
-
-            // Receive messages and find the one with matching ID
-            // We need to receive multiple messages as we can't directly receive by ID
-            var maxAttempts = 10;
-            var batchSize = 10;
-
-            for (var i = 0; i < maxAttempts; i++)
-            {
-                var messages = await receiver.ReceiveMessagesAsync(
-                    maxMessages: batchSize,
-                    maxWaitTime: TimeSpan.FromSeconds(5),
-                    cancellationToken: cancellationToken);
-
-                if (!messages.Any())
+                if (string.IsNullOrEmpty(target.SessionId))
                 {
-                    Console.WriteLine($"[AzureMessageDeleteProvider] No more messages in dead letter queue after waiting 5 seconds");
-                    break;
+                    throw new InvalidOperationException("A session-enabled entity requires the selected message's session ID. Reload before retrying.");
                 }
 
-                Console.WriteLine($"[AzureMessageDeleteProvider] Received {messages.Count} messages in batch {i + 1}");
-
-                foreach (var message in messages)
+                var options = new ServiceBusSessionReceiverOptions
                 {
-                    Console.WriteLine($"[AzureMessageDeleteProvider] Checking message ID: {message.MessageId} (looking for: {messageId})");
-
-                    if (message.MessageId == messageId)
-                    {
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Found target message! Attempting to complete...");
-                        // Found the target message, complete it to remove from dead letter
-                        await receiver.CompleteMessageAsync(message, cancellationToken);
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Successfully deleted message {messageId} from dead letter queue");
-                        return;
-                    }
-                    else
-                    {
-                        // Not the target message, abandon it so it remains in the queue
-                        Console.WriteLine($"[AzureMessageDeleteProvider] Not the target message, abandoning {message.MessageId}");
-                        await receiver.AbandonMessageAsync(message, cancellationToken: cancellationToken);
-                    }
-                }
+                    ReceiveMode = ServiceBusReceiveMode.PeekLock,
+                    PrefetchCount = 0
+                };
+                return string.IsNullOrEmpty(subscription)
+                    ? await _client.AcceptSessionAsync(queueOrTopic, target.SessionId, options, cancellationToken)
+                    : await _client.AcceptSessionAsync(queueOrTopic, subscription, target.SessionId, options, cancellationToken);
             }
+        }
 
-            Console.WriteLine($"[AzureMessageDeleteProvider] Message {messageId} not found in dead letter queue after {maxAttempts} attempts");
-        }
-        finally
+        var receiverOptions = new ServiceBusReceiverOptions
         {
-            await receiver.DisposeAsync();
-        }
+            ReceiveMode = ServiceBusReceiveMode.PeekLock,
+            PrefetchCount = 0,
+            SubQueue = subQueue
+        };
+        return string.IsNullOrEmpty(subscription)
+            ? _client.CreateReceiver(queueOrTopic, receiverOptions)
+            : _client.CreateReceiver(queueOrTopic, subscription, receiverOptions);
     }
+
+    private static MessageDeleteResult NotFound(MessageDeleteTarget target) =>
+        new(MessageDeleteOutcome.NotFound, NotFoundMessage(target));
+
+    internal static string NotFoundMessage(MessageDeleteTarget target) =>
+        target.State == ServiceBusMessageState.Deferred
+            ? "The selected sequence could not be retrieved as a deferred message. It may have been processed or its state may have changed. Reload before retrying."
+            : $"The selected message was not found among the first {TargetedMessageReceiver.ScanBatchSize * TargetedMessageReceiver.MaxScanBatches} available dead-letter messages. It may have been processed, or it may be locked or further back in the queue. Reload before retrying.";
 
     public async ValueTask DisposeAsync() => await _client.DisposeAsync();
 }

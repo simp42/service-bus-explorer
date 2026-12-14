@@ -73,6 +73,8 @@
         <!-- Delete Original Option -->
         <CheckBox Grid.Row="3" 
                   IsChecked="{Binding DeleteOriginal}"
+                  IsEnabled="{Binding CanDeleteOriginal}"
+                  ToolTip.Tip="Only dead-letter and deferred messages can be deleted safely"
                   Content="Delete original message after sending"
                   Margin="0,0,0,10" />
         

@@ -13,128 +13,93 @@ public sealed class AzureMessageResubmitProvider : IMessageResubmitProvider
         _client = authContext.CreateServiceBusClient();
     }
 
-    public async Task ResubmitMessageAsync(
+    public async Task<MessageDeleteResult> ResubmitMessageAsync(
         string queueOrTopic,
-        string messageId,
-        string? subscription = null,
+        string? subscription,
+        MessageDeleteTarget target,
         CancellationToken cancellationToken = default)
     {
-        Console.WriteLine($"[AzureMessageResubmitProvider] ResubmitMessageAsync called: Queue={queueOrTopic}, MessageId={messageId}, Subscription={subscription}");
+        ArgumentNullException.ThrowIfNull(target);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        ServiceBusReceiver? deadLetterReceiver = null;
-        ServiceBusSender? sender = null;
+        if (!target.CanDeleteSafely(fromDeadLetter: true))
+        {
+            return new MessageDeleteResult(MessageDeleteOutcome.Unsupported,
+                "Only dead-letter messages can be resubmitted. Nothing was sent.");
+        }
+
+        var receiverOptions = new ServiceBusReceiverOptions
+        {
+            SubQueue = SubQueue.DeadLetter,
+            ReceiveMode = ServiceBusReceiveMode.PeekLock,
+            PrefetchCount = 0
+        };
 
         try
         {
-            // Create receiver for dead letter queue
-            if (string.IsNullOrEmpty(subscription))
+            await using var deadLetterReceiver = string.IsNullOrEmpty(subscription)
+                ? _client.CreateReceiver(queueOrTopic, receiverOptions)
+                : _client.CreateReceiver(queueOrTopic, subscription, receiverOptions);
+            await using var sender = _client.CreateSender(queueOrTopic);
+
+            var original = await TargetedMessageReceiver.ReceiveAsync(deadLetterReceiver, target, cancellationToken);
+            if (original is null)
             {
-                deadLetterReceiver = _client.CreateReceiver(
-                    queueOrTopic,
-                    new ServiceBusReceiverOptions
-                    {
-                        SubQueue = SubQueue.DeadLetter,
-                        ReceiveMode = ServiceBusReceiveMode.PeekLock
-                    });
-            }
-            else
-            {
-                deadLetterReceiver = _client.CreateReceiver(
-                    queueOrTopic,
-                    subscription,
-                    new ServiceBusReceiverOptions
-                    {
-                        SubQueue = SubQueue.DeadLetter,
-                        ReceiveMode = ServiceBusReceiveMode.PeekLock
-                    });
+                return new MessageDeleteResult(MessageDeleteOutcome.NotFound,
+                    $"{AzureMessageDeleteProvider.NotFoundMessage(target)} Nothing was sent.");
             }
 
-            // Create sender for active queue
-            sender = _client.CreateSender(queueOrTopic);
+            // This constructor copies the body and all properties from the original message.
+            var copy = new Azure.Messaging.ServiceBus.ServiceBusMessage(original);
+            copy.ApplicationProperties["OriginalMessageId"] = original.MessageId;
+            copy.ApplicationProperties["OriginalSequenceNumber"] = original.SequenceNumber;
+            copy.ApplicationProperties["ResubmittedFromDeadLetter"] = true;
+            copy.ApplicationProperties["ResubmittedAt"] = DateTimeOffset.UtcNow.ToString("O");
+            copy.ApplicationProperties["OriginalDeadLetterReason"] = original.DeadLetterReason ?? "Unknown";
+            copy.ApplicationProperties["OriginalDeadLetterErrorDescription"] = original.DeadLetterErrorDescription ?? "Unknown";
 
-            // Try to find and receive the specific message from dead letter queue
-            // We need to receive messages in batches and find the target message
-            ServiceBusReceivedMessage? targetMessage = null;
-            var maxAttempts = 10; // Limit attempts to avoid infinite loop
-            var attempt = 0;
-
-            while (targetMessage == null && attempt < maxAttempts)
+            try
             {
-                attempt++;
-                var messages = await deadLetterReceiver.ReceiveMessagesAsync(
-                    maxMessages: 100,
-                    maxWaitTime: TimeSpan.FromSeconds(2),
-                    cancellationToken: cancellationToken);
-
-                if (!messages.Any())
+                await sender.SendMessageAsync(copy, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                // The send may or may not have reached the broker. Keep the original and
+                // release its lock, and never report this as "nothing was sent".
+                await TargetedMessageReceiver.AbandonQuietlyAsync(deadLetterReceiver, original);
+                if (ex is OperationCanceledException)
                 {
-                    break;
+                    throw;
                 }
 
-                foreach (var msg in messages)
-                {
-                    Console.WriteLine($"[AzureMessageResubmitProvider] Checking message: ID={msg.MessageId}, SequenceNumber={msg.SequenceNumber}");
-
-                    if (msg.MessageId == messageId)
-                    {
-                        Console.WriteLine($"[AzureMessageResubmitProvider] Found target message!");
-                        targetMessage = msg;
-                        // Complete all other messages by abandoning them
-                        foreach (var otherMsg in messages.Where(m => m.MessageId != messageId))
-                        {
-                            await deadLetterReceiver.AbandonMessageAsync(otherMsg, cancellationToken: cancellationToken);
-                        }
-                        break;
-                    }
-                }
-
-                // If we didn't find the target message, abandon all messages
-                if (targetMessage == null)
-                {
-                    foreach (var msg in messages)
-                    {
-                        await deadLetterReceiver.AbandonMessageAsync(msg, cancellationToken: cancellationToken);
-                    }
-                }
+                return new MessageDeleteResult(MessageDeleteOutcome.Indeterminate,
+                    "Sending the copy was not confirmed; it may have been sent. The dead-letter original was kept. Verify the target entity before retrying.");
             }
 
-            if (targetMessage == null)
+            try
             {
-                throw new InvalidOperationException($"Message with ID '{messageId}' not found in dead letter queue after {attempt} attempts");
+                await deadLetterReceiver.CompleteMessageAsync(original, cancellationToken);
+            }
+            catch (ServiceBusException)
+            {
+                return new MessageDeleteResult(MessageDeleteOutcome.Indeterminate,
+                    "The copy was sent, but removal of the dead-letter original was not acknowledged. Reload and verify before retrying.");
             }
 
-            // Create a new message from the received message
-            // This constructor copies all properties from the original message
-            var newMessage = new Azure.Messaging.ServiceBus.ServiceBusMessage(targetMessage);
-
-            // Note: The MessageId will be regenerated by Service Bus when sending
-            // This is a limitation of Azure Service Bus - we cannot preserve the original MessageId
-            Console.WriteLine($"[AzureMessageResubmitProvider] Original MessageId: {targetMessage.MessageId}");
-            Console.WriteLine($"[AzureMessageResubmitProvider] Note: A new MessageId will be assigned upon sending");
-
-            // Add tracking properties to help identify this was resubmitted
-            newMessage.ApplicationProperties["OriginalMessageId"] = targetMessage.MessageId;
-            newMessage.ApplicationProperties["ResubmittedFromDeadLetter"] = true;
-            newMessage.ApplicationProperties["ResubmittedAt"] = DateTimeOffset.UtcNow.ToString("O");
-            newMessage.ApplicationProperties["OriginalDeadLetterReason"] = targetMessage.DeadLetterReason ?? "Unknown";
-            newMessage.ApplicationProperties["OriginalDeadLetterErrorDescription"] = targetMessage.DeadLetterErrorDescription ?? "Unknown";
-
-            // Send the message to the active queue
-            await sender.SendMessageAsync(newMessage, cancellationToken);
-
-            // Complete (remove) the message from dead letter queue
-            await deadLetterReceiver.CompleteMessageAsync(targetMessage, cancellationToken);
+            return new MessageDeleteResult(MessageDeleteOutcome.Deleted,
+                "The copy was sent and the dead-letter original was removed.");
         }
-        finally
+        catch (ServiceBusException ex) when (ex.Reason == ServiceBusFailureReason.MessageNotFound)
         {
-            if (deadLetterReceiver != null)
-            {
-                await deadLetterReceiver.DisposeAsync();
-            }
-            if (sender != null)
-            {
-                await sender.DisposeAsync();
-            }
+            return new MessageDeleteResult(MessageDeleteOutcome.NotFound,
+                $"{AzureMessageDeleteProvider.NotFoundMessage(target)} Nothing was sent.");
+        }
+        catch (ServiceBusException ex) when (ex.Reason is
+            ServiceBusFailureReason.MessageLockLost or ServiceBusFailureReason.ServiceTimeout or
+            ServiceBusFailureReason.ServiceBusy or ServiceBusFailureReason.ServiceCommunicationProblem)
+        {
+            return new MessageDeleteResult(MessageDeleteOutcome.Unavailable,
+                "The selected dead-letter message could not be acquired. Nothing was sent.");
         }
     }
 

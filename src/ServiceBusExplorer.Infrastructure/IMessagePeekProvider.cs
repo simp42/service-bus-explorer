@@ -1,3 +1,4 @@
+using Azure.Messaging.ServiceBus;
 using ServiceBusExplorer.Infrastructure.Models;
 
 namespace ServiceBusExplorer.Infrastructure;
@@ -52,4 +53,9 @@ public record ServiceBusReceivedMessageDto(
     DateTimeOffset EnqueuedTime,
     string Body,
     bool IsDeadLetter = false,
-    IReadOnlyDictionary<string, string>? ApplicationProperties = null);
+    IReadOnlyDictionary<string, string>? ApplicationProperties = null,
+    long? SequenceNumber = null,
+    string? SessionId = null,
+    ServiceBusMessageState? State = null,
+    string? PartitionKey = null,
+    int? DeliveryCount = null);

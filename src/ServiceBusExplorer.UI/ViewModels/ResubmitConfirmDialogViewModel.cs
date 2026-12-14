@@ -12,6 +12,7 @@ public partial class ResubmitConfirmDialogViewModel : ObservableObject
     [ObservableProperty] private string contentType = string.Empty;
     [ObservableProperty] private bool isDeadLetter;
     [ObservableProperty] private bool deleteFromDeadLetter;
+    [ObservableProperty] private bool canDeleteOriginal;
     [ObservableProperty] private int messageCount = 1;
     [ObservableProperty] private bool isMultiple;
     
@@ -26,14 +27,15 @@ public partial class ResubmitConfirmDialogViewModel : ObservableObject
         CancelCommand = new RelayCommand(OnCancel);
     }
     
-    public void Initialize(string messageId, bool isDeadLetter, string entityPath, string contentType)
+    public void Initialize(string messageId, bool isDeadLetter, string entityPath, string contentType, bool canDeleteOriginal)
     {
         MessageId = messageId;
         IsDeadLetter = isDeadLetter;
         MessageStatus = isDeadLetter ? "Dead Letter" : "Active";
         EntityPath = entityPath;
         ContentType = contentType;
-        DeleteFromDeadLetter = isDeadLetter; // Default to true for dead letter messages
+        CanDeleteOriginal = canDeleteOriginal;
+        DeleteFromDeadLetter = isDeadLetter && canDeleteOriginal; // Default to true for dead letter messages
     }
     
     private void OnResubmit()

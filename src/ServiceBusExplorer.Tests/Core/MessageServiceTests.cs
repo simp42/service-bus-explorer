@@ -1,4 +1,5 @@
 #nullable disable
+using Azure.Messaging.ServiceBus;
 using FluentAssertions;
 using Moq;
 using ServiceBusExplorer.Core;
@@ -14,6 +15,7 @@ public class MessageServiceTests
     private Mock<IMessageDeleteProvider> _mockDeleteProvider;
     private Mock<IMessagePurgeProvider> _mockPurgeProvider;
     private Mock<IMessageResubmitProvider> _mockResubmitProvider;
+    private Mock<ILogService> _mockLogService;
     private MessageService _sut;
     private const string ConnectionString = "Endpoint=sb://test.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=test";
     private ServiceBusAuthContext _authContext;
@@ -25,6 +27,7 @@ public class MessageServiceTests
         _mockDeleteProvider = new Mock<IMessageDeleteProvider>();
         _mockPurgeProvider = new Mock<IMessagePurgeProvider>();
         _mockResubmitProvider = new Mock<IMessageResubmitProvider>();
+        _mockLogService = new Mock<ILogService>();
 
         _authContext = new ConnectionStringAuthContext(ConnectionString);
 
@@ -32,7 +35,8 @@ public class MessageServiceTests
             _ => _mockPeekProvider.Object,
             _ => _mockDeleteProvider.Object,
             _ => _mockPurgeProvider.Object,
-            _ => _mockResubmitProvider.Object);
+            _ => _mockResubmitProvider.Object,
+            _mockLogService.Object);
     }
 
     [Test]
@@ -163,12 +167,22 @@ public class MessageServiceTests
     {
         // Arrange
         const string messageId = "msg123";
+        var target = new MessageDeleteTarget(844424930131975, messageId, null, ServiceBusMessageState.Deferred);
+        var expected = new MessageDeleteResult(MessageDeleteOutcome.Deleted, "Completed.");
+        _mockDeleteProvider.Setup(x => x.DeleteActiveMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expected);
 
         // Act
-        await _sut.DeleteActiveMessageAsync(_authContext, "queue1", null, messageId);
+        var result = await _sut.DeleteActiveMessageAsync(_authContext, "queue1", null, target);
 
         // Assert
-        _mockDeleteProvider.Verify(x => x.DeleteActiveMessageAsync("queue1", null, messageId, It.IsAny<CancellationToken>()), Times.Once);
+        result.Should().Be(expected);
+        _mockDeleteProvider.Verify(x => x.DeleteActiveMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()), Times.Once);
+        _mockLogService.Verify(
+            x => x.LogInfo(
+                "MessageService",
+                It.Is<string>(msg => msg.Contains("DeleteActiveMessageAsync") && msg.Contains(messageId))),
+            Times.AtLeastOnce);
     }
 
     [Test]
@@ -176,12 +190,56 @@ public class MessageServiceTests
     {
         // Arrange
         const string messageId = "msg123";
+        var target = new MessageDeleteTarget(844424930131975, messageId, "session", ServiceBusMessageState.Deferred);
+        var expected = new MessageDeleteResult(MessageDeleteOutcome.Unsupported, "Unsafe to scan.");
+        _mockDeleteProvider.Setup(x => x.DeleteDeadLetterMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expected);
 
         // Act
-        await _sut.DeleteDeadLetterMessageAsync(_authContext, "queue1", null, messageId);
+        var result = await _sut.DeleteDeadLetterMessageAsync(_authContext, "queue1", null, target);
 
         // Assert
-        _mockDeleteProvider.Verify(x => x.DeleteDeadLetterMessageAsync("queue1", null, messageId, It.IsAny<CancellationToken>()), Times.Once);
+        result.Should().Be(expected);
+        _mockDeleteProvider.Verify(x => x.DeleteDeadLetterMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()), Times.Once);
+        _mockLogService.Verify(
+            x => x.LogInfo(
+                "MessageService",
+                It.Is<string>(msg => msg.Contains("DeleteDeadLetterMessageAsync") && msg.Contains(messageId))),
+            Times.AtLeastOnce);
+    }
+
+    [Test]
+    public async Task GetPagedMessagesAsync_ShouldNotLogMessageBodiesAsync()
+    {
+        // Arrange
+        var messageBody = "This is a message body that must never appear in logs";
+        var messages = new List<ServiceBusReceivedMessageDto>
+        {
+            new("msg1", "label1", "application/json", DateTimeOffset.Now, messageBody, false)
+        };
+
+        var pagedResult = new PagedResult<ServiceBusReceivedMessageDto>
+        {
+            Items = messages,
+            TotalCount = 1,
+            PageNumber = 1,
+            PageSize = 50
+        };
+
+        _mockPeekProvider.Setup(x => x.PeekPagedAsync("queue1", null, 1, 50, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(pagedResult);
+
+        // Act
+        _ = await _sut.GetPagedMessagesAsync(
+            _authContext, "queue1", null, 1, 50, activeOnly: true);
+
+        // Assert
+        _mockLogService.Verify(
+            x => x.LogInfo(It.IsAny<string>(), It.Is<string>(msg => msg.Contains("message body"))),
+            Times.Never);
+        _mockLogService.Verify(
+            x => x.LogInfo("MessageService", It.Is<string>(msg => msg.Contains("returned=1"))),
+            Times.Once);
     }
 
     [Test]
@@ -208,32 +266,29 @@ public class MessageServiceTests
     }
 
     [Test]
-    public async Task ResubmitDeadLetterMessageAsync_ShouldCallResubmitProvider()
+    public async Task ResubmitDeadLetterMessageAsync_ShouldPassExactTargetAndReturnProviderResult()
     {
-        // Arrange
-        const string messageId = "msg123";
-        const string queueName = "queue1";
+        var target = new MessageDeleteTarget(844424930131975, "msg123", null, ServiceBusMessageState.Active);
+        var expected = new MessageDeleteResult(MessageDeleteOutcome.Deleted, "done");
+        _mockResubmitProvider.Setup(x => x.ResubmitMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(expected);
 
-        // Act
-        await _sut.ResubmitDeadLetterMessageAsync(_authContext, queueName, messageId);
+        var result = await _sut.ResubmitDeadLetterMessageAsync(_authContext, "queue1", null, target);
 
-        // Assert
-        _mockResubmitProvider.Verify(x => x.ResubmitMessageAsync(queueName, messageId, null, It.IsAny<CancellationToken>()), Times.Once);
+        result.Should().Be(expected);
+        _mockResubmitProvider.Verify(x => x.ResubmitMessageAsync("queue1", null, target, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Test]
     public async Task ResubmitDeadLetterMessageAsync_WithSubscription_ShouldPassSubscriptionToProvider()
     {
-        // Arrange
-        const string messageId = "msg123";
-        const string topicName = "topic1";
-        const string subscriptionName = "sub1";
+        var target = new MessageDeleteTarget(42, "msg123", null, ServiceBusMessageState.Active);
+        _mockResubmitProvider.Setup(x => x.ResubmitMessageAsync("topic1", "sub1", target, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new MessageDeleteResult(MessageDeleteOutcome.NotFound, "missing"));
 
-        // Act
-        await _sut.ResubmitDeadLetterMessageAsync(_authContext, topicName, messageId, subscriptionName);
+        var result = await _sut.ResubmitDeadLetterMessageAsync(_authContext, "topic1", "sub1", target);
 
-        // Assert
-        _mockResubmitProvider.Verify(x => x.ResubmitMessageAsync(topicName, messageId, subscriptionName, It.IsAny<CancellationToken>()), Times.Once);
+        result.Outcome.Should().Be(MessageDeleteOutcome.NotFound);
     }
 }
 

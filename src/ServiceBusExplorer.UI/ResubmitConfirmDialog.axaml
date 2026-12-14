@@ -94,6 +94,7 @@
             <!-- Dead Letter specific option -->
             <CheckBox Content="Delete original message from Dead Letter queue after successful resubmit"
                       IsChecked="{Binding DeleteFromDeadLetter}"
+                      IsEnabled="{Binding CanDeleteOriginal}"
                       IsVisible="{Binding IsDeadLetter}"
                       Margin="0,10,0,0" />
         </StackPanel>

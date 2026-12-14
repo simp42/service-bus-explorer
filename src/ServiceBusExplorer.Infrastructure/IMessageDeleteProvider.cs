@@ -1,18 +1,18 @@
+using ServiceBusExplorer.Infrastructure.Models;
+
 namespace ServiceBusExplorer.Infrastructure;
 
-public interface IMessageDeleteProvider
+public interface IMessageDeleteProvider : IAsyncDisposable
 {
-    Task DeleteActiveMessageAsync(
+    Task<MessageDeleteResult> DeleteActiveMessageAsync(
         string queueOrTopic,
         string? subscription,
-        string messageId,
+        MessageDeleteTarget target,
         CancellationToken cancellationToken = default);
         
-    Task DeleteDeadLetterMessageAsync(
+    Task<MessageDeleteResult> DeleteDeadLetterMessageAsync(
         string queueOrTopic,
         string? subscription,
-        string messageId,
+        MessageDeleteTarget target,
         CancellationToken cancellationToken = default);
-        
-    ValueTask DisposeAsync();
 }

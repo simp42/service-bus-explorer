@@ -22,13 +22,18 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
             p => p.Key,
             p => Convert.ToString(p.Value, CultureInfo.InvariantCulture) ?? string.Empty);
 
+    private static ServiceBusReceivedMessageDto ToDto(ServiceBusReceivedMessage message, bool isDeadLetter) =>
+        new(message.MessageId, message.Subject ?? string.Empty, message.ContentType ?? string.Empty,
+            message.EnqueuedTime, message.Body.ToString(), isDeadLetter, ReadApplicationProperties(message),
+            message.SequenceNumber, message.SessionId, message.State, message.PartitionKey, message.DeliveryCount);
+
     public async Task<IReadOnlyList<ServiceBusReceivedMessageDto>> PeekAsync(
         string queueOrTopic,
         string? subscription,
         int maxMessages = 50,
         CancellationToken ct = default)
     {
-        var receiver = subscription is null
+        await using var receiver = subscription is null
             ? _client.CreateReceiver(queueOrTopic, new ServiceBusReceiverOptions
                 { ReceiveMode = ServiceBusReceiveMode.PeekLock })
             : _client.CreateReceiver(queueOrTopic, subscription,
@@ -36,14 +41,7 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
 
         var messages = await receiver.PeekMessagesAsync(maxMessages, cancellationToken: ct);
 
-        return [.. messages.Select(m => new ServiceBusReceivedMessageDto(
-                m.MessageId,
-                m.Subject ?? string.Empty,
-                m.ContentType ?? string.Empty,
-                m.EnqueuedTime,
-                m.Body.ToString(),
-                false,
-                ReadApplicationProperties(m)))];
+        return [.. messages.Select(m => ToDto(m, false))];
     }
 
     public async Task<IReadOnlyList<ServiceBusReceivedMessageDto>> PeekDeadLetterAsync(
@@ -52,7 +50,7 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
         int maxMessages = 50,
         CancellationToken ct = default)
     {
-        var receiver = subscription is null
+        await using var receiver = subscription is null
             ? _client.CreateReceiver(queueOrTopic, new ServiceBusReceiverOptions
                 {
                     ReceiveMode = ServiceBusReceiveMode.PeekLock,
@@ -67,14 +65,7 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
 
         var messages = await receiver.PeekMessagesAsync(maxMessages, cancellationToken: ct);
 
-        return [.. messages.Select(m => new ServiceBusReceivedMessageDto(
-                m.MessageId,
-                m.Subject ?? string.Empty,
-                m.ContentType ?? string.Empty,
-                m.EnqueuedTime,
-                m.Body.ToString(),
-                true,
-                ReadApplicationProperties(m)))];
+        return [.. messages.Select(m => ToDto(m, true))];
     }
 
     public async Task<PagedResult<ServiceBusReceivedMessageDto>> PeekPagedAsync(
@@ -141,14 +132,7 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
         var pagedMessages = allMessages
             .Skip(skipCount)
             .Take(pageSize)
-            .Select(m => new ServiceBusReceivedMessageDto(
-                m.MessageId ?? string.Empty,
-                m.Subject ?? string.Empty,
-                m.ContentType ?? string.Empty,
-                m.EnqueuedTime,
-                m.Body.ToString(),
-                false,
-                ReadApplicationProperties(m)))
+            .Select(m => ToDto(m, false))
             .ToList();
 
         return new PagedResult<ServiceBusReceivedMessageDto>
@@ -222,14 +206,7 @@ public sealed class AzureMessagePeekProvider : IMessagePeekProvider
         var pagedMessages = allMessages
             .Skip(skipCount)
             .Take(pageSize)
-            .Select(m => new ServiceBusReceivedMessageDto(
-                m.MessageId ?? string.Empty,
-                m.Subject ?? string.Empty,
-                m.ContentType ?? string.Empty,
-                m.EnqueuedTime,
-                m.Body.ToString(),
-                true,
-                ReadApplicationProperties(m)))
+            .Select(m => ToDto(m, true))
             .ToList();
 
         return new PagedResult<ServiceBusReceivedMessageDto>

@@ -410,8 +410,8 @@
                                         Background="#F44336"
                                         Foreground="White"
                                         FontWeight="Bold"
-                                        ToolTip.Tip="Delete this message" 
-                                        IsEnabled="{Binding SelectedMessage, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                                        ToolTip.Tip="Delete this message (dead-letter and deferred messages only)" 
+                                        IsEnabled="{Binding SelectedMessage.CanDelete, FallbackValue=False}" />
                             </Grid>
                             <Border Grid.Row="1" 
                                     BorderBrush="LightGray" 

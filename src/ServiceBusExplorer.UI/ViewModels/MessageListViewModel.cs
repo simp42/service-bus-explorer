@@ -337,14 +337,7 @@ public partial class MessageListViewModel : ObservableObject
                     bodyText = bodyText.Replace("  ", " ");
                 }
                 
-                var messageViewModel = new MessageViewModel(
-                    message.MessageId ?? "NO-ID",
-                    message.Label ?? "",
-                    message.ContentType ?? "",
-                    message.EnqueuedTime,
-                    bodyText.Trim(),
-                    message.IsDeadLetter,
-                    message.ApplicationProperties);
+                var messageViewModel = MessageViewModel.FromMessage(message, bodyText.Trim());
                 
                 // Subscribe to property changes to update selection count
                 messageViewModel.PropertyChanged += OnMessagePropertyChanged;
@@ -495,14 +488,7 @@ public partial class MessageListViewModel : ObservableObject
             });
             
             // Create a new MessageViewModel with formatted body
-            var formattedMessage = new MessageViewModel(
-                SelectedMessage.MessageId,
-                SelectedMessage.Label,
-                SelectedMessage.ContentType,
-                SelectedMessage.EnqueuedTime,
-                formattedJson,
-                SelectedMessage.IsDeadLetter,
-                SelectedMessage.ApplicationProperties);
+            var formattedMessage = SelectedMessage.WithBody(formattedJson);
                 
             // Update the selected message
             var index = Messages.IndexOf(SelectedMessage);
@@ -521,14 +507,7 @@ public partial class MessageListViewModel : ObservableObject
                 var formattedXml = xmlDoc.ToString();
                 
                 // Create a new MessageViewModel with formatted body
-                var formattedMessage = new MessageViewModel(
-                    SelectedMessage.MessageId,
-                    SelectedMessage.Label,
-                    SelectedMessage.ContentType,
-                    SelectedMessage.EnqueuedTime,
-                    formattedXml,
-                    SelectedMessage.IsDeadLetter,
-                    SelectedMessage.ApplicationProperties);
+                var formattedMessage = SelectedMessage.WithBody(formattedXml);
                     
                 // Update the selected message
                 var index = Messages.IndexOf(SelectedMessage);
@@ -583,23 +562,28 @@ public partial class MessageListViewModel : ObservableObject
     [RelayCommand]
     private async Task EditAndResendAsync()
     {
-        if (SelectedMessage == null)
+        if (SelectedMessage == null || string.IsNullOrEmpty(_currentEntityPath))
         {
             return;
         }
 
+        var originalMessage = SelectedMessage;
+        var entityPath = _currentEntityPath;
+        var subscription = _currentSubscription;
+        var replacementSent = false;
         try
         {
-            Console.WriteLine($"[EditAndResendAsync] Opening edit dialog for message: {SelectedMessage.MessageId}");
+            Console.WriteLine($"[EditAndResendAsync] Opening edit dialog for message: {originalMessage.MessageId}");
             
             // Create and show edit dialog
             var dialog = new EditMessageDialog();
             var viewModel = new EditMessageDialogViewModel(dialog);
             viewModel.Initialize(
-                SelectedMessage.MessageId,
-                SelectedMessage.Body ?? string.Empty,
-                SelectedMessage.ContentType ?? "application/json",
-                SelectedMessage.IsDeadLetter);
+                originalMessage.MessageId,
+                originalMessage.Body ?? string.Empty,
+                originalMessage.ContentType ?? "application/json",
+                originalMessage.IsDeadLetter,
+                originalMessage.CanDelete);
             dialog.DataContext = viewModel;
             
             var owner = Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
@@ -615,19 +599,28 @@ public partial class MessageListViewModel : ObservableObject
                 return;
             }
 
+            ErrorMessage = null;
             // Store message ID and properties before sending
-            var originalMessageId = SelectedMessage.MessageId;
-            var isDeadLetter = SelectedMessage.IsDeadLetter;
+            var originalMessageId = originalMessage.MessageId;
             var deleteOriginal = viewModel.DeleteOriginal;
+            string? deletionWarning = null;
+            if (deleteOriginal && !originalMessage.CanDelete)
+            {
+                // Refuse before sending so a replacement is never created for an original we cannot remove.
+                ErrorMessage = $"{originalMessage.DeleteUnavailableReason} Nothing was sent.";
+                _logService.LogWarning("MessageListViewModel", ErrorMessage);
+                return;
+            }
             
             // Send the edited message as new
             Console.WriteLine($"[EditAndResendAsync] Sending edited message");
             await _messageService.ResubmitMessageAsync(
                 _authContext,
-                _currentEntityPath!,
+                entityPath,
                 viewModel.MessageBody,
                 viewModel.ContentType,
                 null); // Label can be null for now
+            replacementSent = true;
             Console.WriteLine($"[EditAndResendAsync] Message sent successfully");
                 
             // Delete original message if requested
@@ -636,31 +629,13 @@ public partial class MessageListViewModel : ObservableObject
                 try
                 {
                     Console.WriteLine($"[EditAndResendAsync] Deleting original message {originalMessageId}");
-                    var (queueOrTopic, subscription) = ParseEntityPath(_currentEntityPath!);
-                    
-                    if (isDeadLetter)
-                    {
-                        await _messageService.DeleteDeadLetterMessageAsync(
-                            _authContext,
-                            queueOrTopic,
-                            subscription,
-                            originalMessageId);
-                    }
-                    else
-                    {
-                        await _messageService.DeleteActiveMessageAsync(
-                            _authContext,
-                            queueOrTopic,
-                            subscription,
-                            originalMessageId);
-                    }
-                    
-                    Console.WriteLine($"[EditAndResendAsync] Original message deleted");
+                    var result = await DeleteOriginalAsync(originalMessage, entityPath, subscription);
+                    deletionWarning = ReplacementDeletionWarning(result);
                 }
                 catch (Exception deleteEx)
                 {
-                    Console.WriteLine($"[EditAndResendAsync] Failed to delete original message: {deleteEx.Message}");
-                    // Continue - send was successful even if delete failed
+                    deletionWarning = "Replacement sent, but original deletion was not confirmed. Do not resend automatically.";
+                    _logService.LogWarning("MessageListViewModel", $"{deletionWarning} Error type: {deleteEx.GetType().Name}");
                 }
             }
             
@@ -668,13 +643,15 @@ public partial class MessageListViewModel : ObservableObject
             await RefreshAsync();
             
             // Show success notification
-            ErrorMessage = null;
+            ErrorMessage = deletionWarning ?? ErrorMessage;
             Console.WriteLine($"Message edited and sent successfully");
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Failed to edit and resend message: {ex.Message}";
-            Console.WriteLine($"[EditAndResendAsync] Error: {ex.Message}");
+            ErrorMessage = replacementSent
+                ? "Replacement sent, but a follow-up operation failed. Reload before retrying; do not resend automatically."
+                : "Sending the edited message failed or was not confirmed. Verify before retrying.";
+            _logService.LogError("MessageListViewModel", $"{ErrorMessage} Error type: {ex.GetType().Name}");
         }
     }
     
@@ -687,16 +664,20 @@ public partial class MessageListViewModel : ObservableObject
         }
 
         _logService.LogInfo("MessageListViewModel", $"User initiated resubmit for message: {SelectedMessage.MessageId} (IsDeadLetter: {SelectedMessage.IsDeadLetter})");
-            
+        var originalMessage = SelectedMessage;
+        var entityPath = _currentEntityPath;
+        var subscription = _currentSubscription;
+        var replacementSent = false;
         try
         {
             // Create and show confirmation dialog
             var dialogVm = new ResubmitConfirmDialogViewModel();
             dialogVm.Initialize(
-                SelectedMessage.MessageId,
-                SelectedMessage.IsDeadLetter,
-                _currentEntityPath,
-                SelectedMessage.ContentType);
+                originalMessage.MessageId,
+                originalMessage.IsDeadLetter,
+                entityPath,
+                originalMessage.ContentType,
+                originalMessage.CanDelete);
                 
             var dialog = new ResubmitConfirmDialog { DataContext = dialogVm };
             
@@ -732,42 +713,42 @@ public partial class MessageListViewModel : ObservableObject
                 _logService.LogInfo("MessageListViewModel", "Message resubmit cancelled by user");
                 return;
             }
-            
+
+            ErrorMessage = null;
             _logService.LogInfo("MessageListViewModel", $"Resubmit confirmed - Delete from dead letter: {deleteFromDeadLetter}");
                 
             // Store message ID and properties before refresh
-            var messageId = SelectedMessage.MessageId;
-            var isDeadLetter = SelectedMessage.IsDeadLetter;
+            var messageId = originalMessage.MessageId;
+            var isDeadLetter = originalMessage.IsDeadLetter;
+            string? deletionWarning = null;
             
-            // Resubmit the message
-            _logService.LogInfo("MessageListViewModel", $"Resubmitting message {messageId}");
-            await _messageService.ResubmitMessageAsync(
-                _authContext,
-                _currentEntityPath,
-                SelectedMessage.Body ?? string.Empty,
-                SelectedMessage.ContentType,
-                SelectedMessage.Label);
-            _logService.LogInfo("MessageListViewModel", $"Message {messageId} resubmitted successfully");
-                
-            // Delete from dead letter if requested
             if (deleteFromDeadLetter && isDeadLetter)
             {
-                try
+                if (originalMessage.DeleteTarget is not { } target || !originalMessage.CanDelete)
                 {
-                    Console.WriteLine($"[ResubmitMessageAsync] Deleting message {messageId} from dead letter queue");
-                    var (queueOrTopic, subscription) = ParseEntityPath(_currentEntityPath);
-                    await _messageService.DeleteDeadLetterMessageAsync(
-                        _authContext,
-                        queueOrTopic,
-                        subscription,
-                        messageId);
-                    Console.WriteLine($"[ResubmitMessageAsync] Message {messageId} deleted from dead letter queue");
+                    ErrorMessage = $"{originalMessage.DeleteUnavailableReason} Nothing was sent.";
+                    _logService.LogWarning("MessageListViewModel", ErrorMessage);
+                    return;
                 }
-                catch (Exception deleteEx)
-                {
-                    Console.WriteLine($"[ResubmitMessageAsync] Failed to delete message from dead letter: {deleteEx.Message}");
-                    // Continue - resubmit was successful even if delete failed
-                }
+
+                // Lock the exact original first, then send its copy, then remove it, so nothing
+                // is sent when the original cannot be acquired.
+                _logService.LogInfo("MessageListViewModel", $"Resubmitting dead-letter message {messageId} and removing the original");
+                var result = await _messageService.ResubmitDeadLetterMessageAsync(_authContext, entityPath, subscription, target);
+                replacementSent = result.Outcome is MessageDeleteOutcome.Deleted or MessageDeleteOutcome.Indeterminate;
+                deletionWarning = result.Outcome == MessageDeleteOutcome.Deleted ? null : result.Message;
+            }
+            else
+            {
+                _logService.LogInfo("MessageListViewModel", $"Resubmitting message {messageId}");
+                await _messageService.ResubmitMessageAsync(
+                    _authContext,
+                    entityPath,
+                    originalMessage.Body ?? string.Empty,
+                    originalMessage.ContentType,
+                    originalMessage.Label);
+                replacementSent = true;
+                _logService.LogInfo("MessageListViewModel", $"Message {messageId} resubmitted successfully");
             }
             
             // Refresh the message list
@@ -776,15 +757,15 @@ public partial class MessageListViewModel : ObservableObject
             Console.WriteLine($"[ResubmitMessageAsync] Message list refreshed");
             
             // Show success notification (you can implement a proper notification system)
-            ErrorMessage = null;
+            ErrorMessage = deletionWarning ?? ErrorMessage;
             Console.WriteLine($"Message {messageId} resubmitted successfully");
         }
         catch (Exception ex)
         {
-            ErrorMessage = $"Failed to resubmit message: {ex.Message}";
-            Console.WriteLine($"[ResubmitMessageAsync] Error resubmitting message: {ex.Message}");
-            Console.WriteLine($"[ResubmitMessageAsync] Stack trace: {ex.StackTrace}");
-            Console.WriteLine($"[ResubmitMessageAsync] Inner exception: {ex.InnerException?.Message}");
+            ErrorMessage = replacementSent
+                ? "Replacement sent, but a follow-up operation failed. Reload before retrying; do not resend automatically."
+                : "Resubmitting the message failed or was not confirmed. Verify before retrying.";
+            _logService.LogError("MessageListViewModel", $"{ErrorMessage} Error type: {ex.GetType().Name}");
         }
     }
     
@@ -870,8 +851,18 @@ public partial class MessageListViewModel : ObservableObject
     
     private async Task DeleteMessageAsync()
     {
-        if (SelectedMessage == null)
+        if (SelectedMessage == null || string.IsNullOrEmpty(_currentEntityPath))
         {
+            return;
+        }
+
+        var originalMessage = SelectedMessage;
+        var entityPath = _currentEntityPath;
+        var subscription = _currentSubscription;
+        if (!originalMessage.CanDelete)
+        {
+            ErrorMessage = originalMessage.DeleteUnavailableReason;
+            _logService.LogWarning("MessageListViewModel", ErrorMessage!);
             return;
         }
 
@@ -881,7 +872,7 @@ public partial class MessageListViewModel : ObservableObject
             
             var dialog = new DeleteConfirmDialog();
             var viewModel = new DeleteConfirmDialogViewModel();
-            viewModel.Initialize(SelectedMessage.MessageId, _currentEntityPath ?? "", SelectedMessage.IsDeadLetter);
+            viewModel.Initialize(originalMessage.MessageId, entityPath, originalMessage.IsDeadLetter);
             dialog.DataContext = viewModel;
             
             var owner = Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
@@ -909,45 +900,28 @@ public partial class MessageListViewModel : ObservableObject
                 
             IsLoading = true;
             ErrorMessage = null;
-            
+            MessageDeleteResult? deleteResult = null;
             try
             {
                 // Store message info before deletion
-                var messageId = SelectedMessage.MessageId;
-                var isDeadLetter = SelectedMessage.IsDeadLetter;
+                var messageId = originalMessage.MessageId;
+                var isDeadLetter = originalMessage.IsDeadLetter;
                 
                 _logService.LogInfo("MessageListViewModel", $"Deleting message {messageId} from {(isDeadLetter ? "dead letter" : "active")} queue");
                 
-                var (queueOrTopic, subscription) = ParseEntityPath(_currentEntityPath!);
-                
-                if (isDeadLetter)
-                {
-                    await _messageService.DeleteDeadLetterMessageAsync(
-                        _authContext,
-                        queueOrTopic,
-                        subscription,
-                        messageId);
-                }
-                else
-                {
-                    await _messageService.DeleteActiveMessageAsync(
-                        _authContext,
-                        queueOrTopic,
-                        subscription,
-                        messageId);
-                }
-                
-                _logService.LogInfo("MessageListViewModel", $"Message {messageId} deleted successfully");
+                deleteResult = await DeleteOriginalAsync(originalMessage, entityPath, subscription);
                 
                 // Refresh the message list
                 await RefreshAsync();
                 
-                ErrorMessage = null;
+                ErrorMessage = deleteResult.Outcome == MessageDeleteOutcome.Deleted ? ErrorMessage : deleteResult.Message;
             }
             catch (Exception ex)
             {
-                ErrorMessage = $"Failed to delete message: {ex.Message}";
-                _logService.LogError("MessageListViewModel", $"Error deleting message: {ex.Message}", ex);
+                ErrorMessage = deleteResult is null
+                    ? "Message deletion was not confirmed. Reload before retrying."
+                    : $"{deleteResult.Message} Refresh failed; reload the message list.";
+                _logService.LogError("MessageListViewModel", $"{ErrorMessage} Error type: {ex.GetType().Name}");
             }
             finally
             {
@@ -962,7 +936,28 @@ public partial class MessageListViewModel : ObservableObject
             IsLoading = false;
         }
     }
-    
+
+    private async Task<MessageDeleteResult> DeleteOriginalAsync(
+        MessageViewModel message, string entityPath, string? subscription)
+    {
+        if (message.DeleteTarget is not { } target)
+        {
+            var missing = new MessageDeleteResult(MessageDeleteOutcome.Unsupported,
+                "Message identity is unavailable. Reload the message list before deleting.");
+            _logService.LogWarning("MessageListViewModel", missing.Message);
+            return missing;
+        }
+
+        return message.IsDeadLetter
+            ? await _messageService.DeleteDeadLetterMessageAsync(_authContext, entityPath, subscription, target)
+            : await _messageService.DeleteActiveMessageAsync(_authContext, entityPath, subscription, target);
+    }
+
+    public static string? ReplacementDeletionWarning(MessageDeleteResult result) =>
+        result.Outcome == MessageDeleteOutcome.Deleted
+            ? null
+            : $"Replacement sent, but original deletion was not confirmed: {result.Message} Do not resend automatically.";
+
     private void UpdateAllMessagesSelection(bool isSelected)
     {
         foreach (var message in Messages)
@@ -1033,27 +1028,45 @@ public partial class MessageListViewModel : ObservableObject
             
             var successCount = 0;
             var failCount = 0;
+            var uncertainCount = 0;
             
             for (var i = 0; i < selectedMessages.Count; i++)
             {
                 var message = selectedMessages[i];
                 ProgressMessage = $"Processing message {i + 1} of {selectedMessages.Count}...";
                 
+                if (message.DeleteTarget is not { } target || !message.CanDelete)
+                {
+                    failCount++;
+                    _logService.LogWarning("MessageListViewModel", $"Skipped resubmit of message {message.MessageId}: {message.DeleteUnavailableReason}");
+                    continue;
+                }
+
                 try
                 {
-                    await _messageService.ResubmitDeadLetterMessageAsync(
+                    var outcome = await _messageService.ResubmitDeadLetterMessageAsync(
                         _authContext,
                         _currentEntityPath!,
-                        message.MessageId,
-                        _currentSubscription);
-                    
-                    successCount++;
-                    _logService.LogInfo("MessageListViewModel", $"Message {message.MessageId} resubmitted successfully");
+                        _currentSubscription,
+                        target);
+
+                    if (outcome.Outcome == MessageDeleteOutcome.Deleted)
+                    {
+                        successCount++;
+                        _logService.LogInfo("MessageListViewModel", $"Message {message.MessageId} (sequence {target.SequenceNumber}) resubmitted successfully");
+                    }
+                    else
+                    {
+                        failCount++;
+                        uncertainCount += outcome.Outcome == MessageDeleteOutcome.Indeterminate ? 1 : 0;
+                        _logService.LogWarning("MessageListViewModel", $"Resubmit of message {message.MessageId} (sequence {target.SequenceNumber}) not completed: {outcome.Outcome}. {outcome.Message}");
+                    }
                 }
                 catch (Exception ex)
                 {
                     failCount++;
-                    _logService.LogError("MessageListViewModel", $"Failed to resubmit message {message.MessageId}: {ex.Message}");
+                    uncertainCount++;
+                    _logService.LogError("MessageListViewModel", $"Failed to resubmit message {message.MessageId}: {ex.GetType().Name}");
                 }
             }
             
@@ -1065,7 +1078,9 @@ public partial class MessageListViewModel : ObservableObject
             }
             else
             {
-                ErrorMessage = $"Resubmitted {successCount} messages, {failCount} failed";
+                ErrorMessage = uncertainCount == 0
+                    ? $"Resubmitted {successCount} messages, {failCount} failed (nothing was sent for the failed ones)"
+                    : $"Resubmitted {successCount} messages, {failCount} failed; for {uncertainCount} of them a copy may have been sent. Reload and verify before retrying.";
             }
             
             // Clear selection

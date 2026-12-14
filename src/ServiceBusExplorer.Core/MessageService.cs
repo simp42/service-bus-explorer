@@ -13,12 +13,14 @@ public sealed class MessageService(
     Func<ServiceBusAuthContext, IMessagePeekProvider> providerFactory,
     Func<ServiceBusAuthContext, IMessageDeleteProvider>? deleteProviderFactory = null,
     Func<ServiceBusAuthContext, IMessagePurgeProvider>? purgeProviderFactory = null,
-    Func<ServiceBusAuthContext, IMessageResubmitProvider>? resubmitProviderFactory = null)
+    Func<ServiceBusAuthContext, IMessageResubmitProvider>? resubmitProviderFactory = null,
+    ILogService? logService = null)
 {
     private readonly Func<ServiceBusAuthContext, IMessagePeekProvider> _providerFactory = providerFactory;
     private readonly Func<ServiceBusAuthContext, IMessageDeleteProvider> _deleteProviderFactory = deleteProviderFactory ?? (authContext => new AzureMessageDeleteProvider(authContext));
     private readonly Func<ServiceBusAuthContext, IMessagePurgeProvider> _purgeProviderFactory = purgeProviderFactory ?? (authContext => new AzureMessagePurgeProvider(authContext));
     private readonly Func<ServiceBusAuthContext, IMessageResubmitProvider> _resubmitProviderFactory = resubmitProviderFactory ?? (authContext => new AzureMessageResubmitProvider(authContext));
+    private readonly ILogService _logService = logService ?? new LogService();
 
     /// <summary>
     ///     Peeks up to <paramref name="count"/> messages from the specified
@@ -95,17 +97,25 @@ public sealed class MessageService(
         CancellationToken ct = default)
     {
         await using var provider = _providerFactory(authContext);
+
+        _logService.LogInfo(
+            "MessageService",
+            $"GetPagedMessagesAsync request: entity={queueOrTopic}, subscription={subscription ?? "<none>"}, page={pageNumber}, pageSize={pageSize}, activeOnly={activeOnly}, deadLetterOnly={deadLetterOnly}");
         
         // Handle different filter cases
         if (deadLetterOnly)
         {
             // Only dead letter messages
-            return await provider.PeekDeadLetterPagedAsync(queueOrTopic, subscription, pageNumber, pageSize, ct);
+            var result = await provider.PeekDeadLetterPagedAsync(queueOrTopic, subscription, pageNumber, pageSize, ct);
+            LogPagedMessageDetails(result, queueOrTopic, subscription, pageNumber, pageSize, "dead-letter");
+            return result;
         }
         else if (activeOnly)
         {
             // Only active messages
-            return await provider.PeekPagedAsync(queueOrTopic, subscription, pageNumber, pageSize, ct);
+            var result = await provider.PeekPagedAsync(queueOrTopic, subscription, pageNumber, pageSize, ct);
+            LogPagedMessageDetails(result, queueOrTopic, subscription, pageNumber, pageSize, "active");
+            return result;
         }
         else
         {
@@ -132,13 +142,15 @@ public sealed class MessageService(
                     allMessages.AddRange(deadLetterResult.Items);
                 }
                 
-                return new PagedResult<ServiceBusReceivedMessageDto>
+                var result = new PagedResult<ServiceBusReceivedMessageDto>
                 {
                     Items = allMessages,
                     TotalCount = totalCount,
                     PageNumber = 1,
                     PageSize = pageSize
                 };
+                LogPagedMessageDetails(result, queueOrTopic, subscription, 1, pageSize, "all");
+                return result;
             }
             else
             {
@@ -186,13 +198,15 @@ public sealed class MessageService(
                     }
                 }
                 
-                return new PagedResult<ServiceBusReceivedMessageDto>
+                var result = new PagedResult<ServiceBusReceivedMessageDto>
                 {
                     Items = allMessages,
                     TotalCount = totalCount,
                     PageNumber = pageNumber,
                     PageSize = pageSize
                 };
+                LogPagedMessageDetails(result, queueOrTopic, subscription, pageNumber, pageSize, "all");
+                return result;
             }
         }
     }
@@ -239,41 +253,77 @@ public sealed class MessageService(
     }
     
     /// <summary>
-    ///     Deletes a message from the dead letter queue.
+    ///     Attempts safe targeted deletion from the active entity.
     /// </summary>
-    /// <param name="connectionString">Namespace connection string.</param>
+    /// <param name="authContext">Namespace authentication context.</param>
     /// <param name="queueOrTopic">Queue name or Topic name.</param>
     /// <param name="subscription">Subscription name if it's a topic.</param>
-    /// <param name="messageId">Message ID to delete.</param>
+    /// <param name="target">Broker identity of the selected message.</param>
     /// <param name="ct">Cancellation token.</param>
-    public async Task DeleteActiveMessageAsync(
+    public async Task<MessageDeleteResult> DeleteActiveMessageAsync(
         ServiceBusAuthContext authContext,
         string queueOrTopic,
         string? subscription,
-        string messageId,
+        MessageDeleteTarget target,
         CancellationToken ct = default)
     {
+        _logService.LogInfo(
+            "MessageService",
+            $"DeleteActiveMessageAsync command: entity={queueOrTopic}, subscription={subscription ?? "<none>"}, target={target}");
         await using var deleteProvider = _deleteProviderFactory(authContext);
-        await deleteProvider.DeleteActiveMessageAsync(
+        var result = await deleteProvider.DeleteActiveMessageAsync(
             queueOrTopic,
             subscription,
-            messageId,
+            target,
             ct);
+        LogDeleteResult(target, result);
+        return result;
     }
     
-    public async Task DeleteDeadLetterMessageAsync(
+    public async Task<MessageDeleteResult> DeleteDeadLetterMessageAsync(
         ServiceBusAuthContext authContext,
         string queueOrTopic,
         string? subscription,
-        string messageId,
+        MessageDeleteTarget target,
         CancellationToken ct = default)
     {
+        _logService.LogInfo(
+            "MessageService",
+            $"DeleteDeadLetterMessageAsync command: entity={queueOrTopic}, subscription={subscription ?? "<none>"}, target={target}");
         await using var deleteProvider = _deleteProviderFactory(authContext);
-        await deleteProvider.DeleteDeadLetterMessageAsync(
+        var result = await deleteProvider.DeleteDeadLetterMessageAsync(
             queueOrTopic,
             subscription,
-            messageId,
+            target,
             ct);
+        LogDeleteResult(target, result);
+        return result;
+    }
+
+    private void LogDeleteResult(MessageDeleteTarget target, MessageDeleteResult result)
+    {
+        var message = $"Delete result: sequence={target.SequenceNumber}, messageId={target.MessageId}, outcome={result.Outcome}. {result.Message}";
+        if (result.Outcome == MessageDeleteOutcome.Deleted)
+        {
+            _logService.LogInfo("MessageService", message);
+        }
+        else
+        {
+            _logService.LogWarning("MessageService", message);
+        }
+    }
+
+    private void LogPagedMessageDetails(
+        PagedResult<ServiceBusReceivedMessageDto> pagedResult,
+        string queueOrTopic,
+        string? subscription,
+        int pageNumber,
+        int pageSize,
+        string mode)
+    {
+        _logService.LogInfo(
+            "MessageService",
+            $"GetPagedMessagesAsync result: entity={queueOrTopic}, subscription={subscription ?? "<none>"}, mode={mode}, page={pageNumber}, pageSize={pageSize}, returned={pagedResult.Items.Count}, total={pagedResult.TotalCount}");
     }
     
     /// <summary>
@@ -316,20 +366,26 @@ public sealed class MessageService(
     }
     
     /// <summary>
-    ///     Resubmits a dead letter message back to the active queue.
+    ///     Resubmits the dead-letter message identified by <paramref name="target"/> and removes the
+    ///     original. See <see cref="IMessageResubmitProvider.ResubmitMessageAsync"/> for outcomes.
     /// </summary>
-    public async Task ResubmitDeadLetterMessageAsync(
+    public async Task<MessageDeleteResult> ResubmitDeadLetterMessageAsync(
         ServiceBusAuthContext authContext,
         string queueOrTopic,
-        string messageId,
-        string? subscription = null,
+        string? subscription,
+        MessageDeleteTarget target,
         CancellationToken ct = default)
     {
+        _logService.LogInfo(
+            "MessageService",
+            $"ResubmitDeadLetterMessageAsync command: entity={queueOrTopic}, subscription={subscription ?? "<none>"}, target={target}");
         await using var resubmitProvider = _resubmitProviderFactory(authContext);
-        await resubmitProvider.ResubmitMessageAsync(
+        var result = await resubmitProvider.ResubmitMessageAsync(
             queueOrTopic,
-            messageId,
             subscription,
+            target,
             ct);
+        LogDeleteResult(target, result);
+        return result;
     }
 }
